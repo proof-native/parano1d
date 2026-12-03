@@ -13,8 +13,7 @@
 use std::{borrow::Cow, path::Path, sync::Arc};
 
 use libmdbx::{
-    Database, DatabaseOptions, Mode, NoWriteMap, ObjectLength, Table, TableFlags, Transaction,
-    WriteFlags, RO, RW,
+    Database, NoWriteMap, ObjectLength, Table, TableFlags, Transaction, WriteFlags, RO, RW,
 };
 use noid_poseidon2b::primitives::TxBodyHash;
 use noid_tx::unpack_amount_creation_id;
@@ -45,6 +44,7 @@ use crate::storage::serial::{
 use crate::storage::snapshot_staging::{FinalizedSnapshotStaging, SnapshotStagingError};
 
 mod creation_headers;
+mod geometry;
 
 // ---------------------------------------------------------------------------
 // Table names
@@ -1826,41 +1826,7 @@ impl MdbxStore {
     /// Open or create the MDBX database at `path`.
     /// Creates all tables on first run; subsequent opens reuse them.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        use libmdbx::{ReadWriteOptions, SyncMode};
-        // Set explicit MDBX geometry via ReadWriteOptions.
-        //
-        // Default libmdbx pre-allocates ~256 MB on first open regardless of actual data
-        // size. For a node with 160 active UTXOs this wastes disk and inflates VmSize.
-        //
-        // Sizing rationale:
-        //   min_size  = 4 MB — enough for genesis + a few hundred blocks
-        //   max_size  = 1 TiB — at the theoretical 2^32 live-slot ceiling the
-        //                        sparse segment payloads are ~200 GiB and the
-        //                        mandatory owner index is another ~208 GiB before
-        //                        permanent indexes and B+tree overhead. This is
-        //                        an address-space ceiling, not eager allocation.
-        //   growth_step = 64 MB — incremental growth to avoid resize churn
-        let rw = ReadWriteOptions {
-            sync_mode: SyncMode::Durable,
-            min_size: Some(4 * 1024 * 1024),                // 4 MiB
-            max_size: Some(1024isize * 1024 * 1024 * 1024), // 1 TiB virtual ceiling
-            growth_step: Some(64 * 1024 * 1024),            // 64 MiB steps
-            ..Default::default()
-        };
-        let db = Database::<NoWriteMap>::open_with_options(
-            path,
-            DatabaseOptions {
-                max_tables: Some(N_TABLES),
-                mode: Mode::ReadWrite(rw),
-                // Reuse the most recently retired contiguous terminal pages
-                // before walking older fragmented GC records. This changes
-                // only local page allocation; the MDBX format and all chain
-                // data remain identical and readable without this flag.
-                liforeclaim: true,
-                rp_augment_limit: Some(MDBX_RECLAIM_PAGE_SEARCH_LIMIT),
-                ..Default::default()
-            },
-        )?;
+        let db = geometry::open(path)?;
         // SAFETY: `db` owns this live environment and has not been shared or
         // started a transaction. The option changes only the local allocator.
         // libmdbx 0.6 does not expose this setting through DatabaseOptions.
@@ -4958,6 +4924,7 @@ mod tests {
     use crate::fri_state::SlotValue;
     use crate::state::ChainState;
     use crate::storage::FinalizedCheckpoint;
+    use libmdbx::{DatabaseOptions, Mode};
     use noid_core::Block128;
     use noid_poseidon2b::primitives::Address;
     use noid_tx::{

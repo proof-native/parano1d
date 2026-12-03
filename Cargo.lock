@@ -3954,6 +3954,7 @@ name = "noid_chain"
 version = "2.1.1"
 dependencies = [
  "bincode",
+ "libc",
  "libmdbx",
  "mdbx-sys",
  "noid_core",
